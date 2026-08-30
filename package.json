@@ -1,0 +1,11 @@
+{
+  "name": "vencord-autostream",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/userplugins/autoStream/index.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
