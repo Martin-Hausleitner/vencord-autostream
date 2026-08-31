@@ -1,6 +1,6 @@
 /*
  * Vencord, a Discord client mod
- * Copyright (c) 2026 Martin
+ * Copyright (c) 2026 AutoStream contributors
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
@@ -226,6 +226,11 @@ let panelAnchorActivated = false;
 let autoShareLifecycle: ReturnType<typeof createAutoShareLifecycle> | null = null;
 let autoShareConfigKey: string | null = null;
 let voiceStateTimer: ReturnType<typeof setInterval> | null = null;
+let voiceStateGrace: ReturnType<typeof setTimeout> | null = null;
+let lastVoiceChannelSeenAt = 0;
+const rowActions = new Map<string, HTMLButtonElement>();
+let rowStyle: HTMLStyleElement | null = null;
+let pendingRowJoin: { channelId: string; controller: AbortController } | null = null;
 let headerButton: HTMLButtonElement | null = null;
 let recoverableDialog: HTMLElement | null = null;
 let lastObservedSummary: { screen: number; effectiveFps: number } | null = null;
@@ -326,11 +331,14 @@ function getCurrentVoiceChannel() {
 }
 
 function findScreenShareButton() {
-    const labelledButton = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button =>
-        isVisibleInteractive(button) && (SCREEN_SHARE_LABEL.test(button.getAttribute("aria-label") ?? "")
-        || SCREEN_SHARE_LABEL.test(button.title))
-    );
-    if (labelledButton) return labelledButton;
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>("button:not([data-vc-autostream])")).filter(isVisibleInteractive);
+    const exactLabels = ["bildschirm übertragen", "share your screen", "screen share", "partager votre écran", "compartir pantalla", "scherm delen", "condividi schermo", "streaming beenden", "stop streaming", "arrêter la diffusion", "detener transmisión", "streaming stoppen", "interrompi streaming"];
+    const exact = buttons.filter(button => exactLabels.includes(normalizeAccessibleName(button.getAttribute("aria-label") ?? button.title)));
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) return;
+    const candidates = buttons.filter(button => SCREEN_SHARE_LABEL.test(button.getAttribute("aria-label") ?? "") || SCREEN_SHARE_LABEL.test(button.title));
+    if (candidates.length === 1) return candidates[0];
+    if (candidates.length > 1) return;
 
     const label = Array.from(document.querySelectorAll<HTMLElement>("span, div")).find(element =>
         element.children.length === 0 && isVisibleInteractive(element) && SCREEN_SHARE_LABEL.test(element.textContent?.trim() ?? "")
@@ -356,7 +364,11 @@ function setButtonStatus(button: HTMLButtonElement, text: string, disabled = fal
 function injectQuickStreamButton() {
     const currentButton = quickButtonRef?.isConnected ? quickButtonRef : document.getElementById(QUICK_STREAM_BUTTON_ID) as HTMLButtonElement | null;
     const screenShareButton = nativeAnchor?.isConnected ? nativeAnchor : findScreenShareButton();
-    if (!getCurrentVoiceChannel() || !screenShareButton) {
+    const currentVoice = getCurrentVoiceChannel();
+    if (currentVoice) { lastVoiceChannelSeenAt = Date.now(); if (voiceStateGrace) { clearTimeout(voiceStateGrace); voiceStateGrace = null; } }
+    if (!currentVoice || !screenShareButton) {
+        const remaining = Math.max(0, 2000 - (Date.now() - lastVoiceChannelSeenAt));
+        if (nativeAnchor?.isConnected && remaining > 0) { if (!voiceStateGrace) voiceStateGrace = setTimeout(() => { voiceStateGrace = null; scheduleInjection(); }, remaining); return; }
         document.querySelectorAll(`#${QUICK_STREAM_BUTTON_ID}`).forEach(button => button.remove());
         quickButtonRef = null;
         nativeAnchor = null;
@@ -373,7 +385,7 @@ function injectQuickStreamButton() {
     }
     currentButton?.remove();
 
-    const quickButton = document.createElement("button");
+    const quickButton = document.createElement("button"); quickButton.dataset.vcAutostream = "true";
     quickButton.id = QUICK_STREAM_BUTTON_ID;
     quickButton.type = "button";
     quickButton.className = screenShareButton.className;
@@ -398,13 +410,32 @@ function scheduleInjection() {
         injectQuickStreamButton();
         injectPickerQuickButton();
         injectChannelHeaderButton();
+        injectChannelRowActions();
     }, 0);
+}
+
+function injectChannelRowActions() {
+    const seen = new Set<string>();
+    document.querySelectorAll<HTMLElement>("[data-list-item-id*='channels___'],[role='treeitem']").forEach(row => {
+        const channelId = row.getAttribute("data-list-item-id")?.split("___").pop();
+        const channel = channelId ? ChannelStore.getChannel(channelId) : null;
+        if (!channelId || !channel || !(channel.isGuildVocal?.() || channel.type === 2 || channel.type === 13)) return;
+        seen.add(channelId);
+        if (rowActions.get(channelId)?.isConnected) { const b = rowActions.get(channelId)!; const label = `Stream screen ${settings.store.screenNumber} in ${channel.name}`; setButtonStatus(b, label); return; }
+        const button = document.createElement("button"); button.type = "button"; button.dataset.vcAutostream = "true"; button.className = `${row.querySelector<HTMLElement>("button")?.className ?? ""} vc-autostream-row-action`.trim();
+        const label = `Stream screen ${settings.store.screenNumber} in ${channel.name}`; setButtonStatus(button, label); button.innerHTML = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path fill=\"currentColor\" d=\"M4 5h16v10H4z\"/></svg>";
+        row.dataset.vcAutostreamRow = "true";
+        button.onclick = async event => { event.preventDefault(); event.stopPropagation(); if (activeRun || pendingRowJoin) return; const controller = new AbortController(); pendingRowJoin = { channelId, controller }; button.disabled = true; button.setAttribute("aria-busy", "true"); try { if (getCurrentVoiceChannel()?.id !== channelId) { (row.querySelector("a") as HTMLElement | null)?.click(); await waitForUnique(() => getCurrentVoiceChannel()?.id === channelId ? getCurrentVoiceChannel() : null, 3000, controller.signal); } if (!activeRun) await startFlow("panel"); } catch (error) { if (!(error instanceof DOMException && error.name === "AbortError")) mountRecoverableDialog(error instanceof Error ? error.message : "Unable to join channel.", "panel"); } finally { if (pendingRowJoin?.controller === controller) pendingRowJoin = null; button.disabled = false; button.removeAttribute("aria-busy"); } };
+        row.appendChild(button); rowActions.set(channelId, button);
+    });
+    for (const [id, button] of rowActions) if (!seen.has(id) || !button.isConnected) { button.closest("[data-vc-autostream-row]")?.removeAttribute("data-vc-autostream-row"); button.remove(); rowActions.delete(id); }
+    if (!rowStyle) { rowStyle = document.createElement("style"); rowStyle.textContent = ".vc-autostream-row-action{width:32px;height:32px;margin:0 4px 0 8px;opacity:0;pointer-events:none;color:var(--interactive-normal);background:transparent;border:0}.vc-autostream-row-action:hover,.vc-autostream-row-action:focus-visible,[data-vc-autostream-row]:hover .vc-autostream-row-action,[data-vc-autostream-row]:focus-within .vc-autostream-row-action{opacity:1;pointer-events:auto}.vc-autostream-row-action:focus-visible{outline:2px solid var(--focus-primary);outline-offset:2px}"; document.head.appendChild(rowStyle); }
 }
 
 export default definePlugin({
     name: "AutoStream",
     description: "Adds a click-only shortcut beside Discord’s screen-share control that opens Discord’s supported source and quality picker.",
-    authors: [{ id: 0n, name: "Martin & AI" }],
+    authors: [{ id: 0n, name: "AutoStream contributors" }],
     tags: ["Voice", "Media"],
     enabledByDefault: true,
     settings,
@@ -415,7 +446,8 @@ start() {
  autoShareLifecycle = createAutoShareLifecycle({ targetChannel: settings.store.targetVoiceChannel, autoShareOnJoin: settings.store.autoShareOnJoin, share: () => void startFlow("panel") });
  autoShareLifecycle.onStartup({ channelName: getCurrentVoiceChannel()?.name }); // current channel initialized without triggering
  voiceStateTimer = setInterval(() => {
-  const currentChannel = getCurrentVoiceChannel();
+ const currentChannel = getCurrentVoiceChannel();
+  scheduleInjection();
   const configKey = `${settings.store.targetVoiceChannel}\0${settings.store.autoShareOnJoin}`;
   if (configKey !== autoShareConfigKey) {
    autoShareLifecycle = createAutoShareLifecycle({ targetChannel: settings.store.targetVoiceChannel, autoShareOnJoin: settings.store.autoShareOnJoin, share: () => void startFlow("panel") });
@@ -435,11 +467,16 @@ start() {
     stop() {
         stopped = true;
         activeRun?.controller.abort();
+        pendingRowJoin?.controller.abort();
         activeRun = null;
         autoShareLifecycle = null;
         autoShareConfigKey = null;
         if (voiceStateTimer) clearInterval(voiceStateTimer);
         voiceStateTimer = null;
+        if (voiceStateGrace) clearTimeout(voiceStateGrace);
+        voiceStateGrace = null;
+        rowActions.forEach(button => { button.closest("[data-vc-autostream-row]")?.removeAttribute("data-vc-autostream-row"); button.remove(); }); rowActions.clear();
+        rowStyle?.remove(); rowStyle = null; pendingRowJoin = null;
         panelObserver?.disconnect();
         panelObserver = null;
         if (refreshTimer) clearTimeout(refreshTimer);

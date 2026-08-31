@@ -20,3 +20,5 @@ From this directory, run:
 npm install
 npm test
 ```
+
+Static checks and unit tests are covered locally. Live Discord screenshots and end-to-end validation are still pending; no such evidence is included in this repository.
